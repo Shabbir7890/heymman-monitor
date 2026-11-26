@@ -257,6 +257,94 @@ class TelegramTest(unittest.TestCase):
         self.assertEqual(session.post.call_count, 1)
 
 
+class StatusCommandTest(unittest.TestCase):
+    NOW = 1_800_000_000
+
+    def setUp(self):
+        self.monitor = bot.Monitor(FakeNotifier())
+        self.monitor.started = self.NOW - 30
+        self.servers = bot.parse_servers(PAGE)
+        self.tg = FakeNotifier()
+
+    def snap(self, age=12, **qty):
+        stock = bot.parse_stock(stock_json(**qty))
+        self.monitor.snapshot = (self.servers, stock, self.NOW - age)
+
+    def update(self, text="/status", chat=123, age=1, uid=1):
+        return {"update_id": uid, "message": {
+            "chat": {"id": chat}, "date": self.NOW - age, "text": text}}
+
+    def test_lists_available_servers(self):
+        self.snap(s475="1", s453="2", s477="0")
+        text = bot.format_status(self.monitor, self.NOW)
+        self.assertIn("2 of 3 servers available", text)
+        self.assertIn("EPYC Zen 2 / 2x 7702", text)
+        self.assertIn("$44/mo", text)
+        self.assertIn("pid=453", text)
+        self.assertNotIn("E5-2699", text)
+        self.assertIn("Last check: 12s ago", text)
+
+    def test_none_available(self):
+        self.snap(s475="0")
+        text = bot.format_status(self.monitor, self.NOW)
+        self.assertIn("No servers available", text)
+        self.assertIn("3 monitored", text)
+
+    def test_before_first_check_and_after_failure(self):
+        self.monitor.last_error = ("ConnectionError", self.NOW - 5)
+        text = bot.format_status(self.monitor, self.NOW)
+        self.assertIn("no check has succeeded yet", text)
+        self.assertIn("ConnectionError", text)
+
+    def test_long_list_is_truncated(self):
+        servers = {str(i): {"processor": "X" * 60, "memory": "M", "storage": "S" * 40,
+                            "price": "$1/mo"} for i in range(200)}
+        self.monitor.snapshot = (servers, {k: True for k in servers}, self.NOW)
+        text = bot.format_status(self.monitor, self.NOW)
+        self.assertLess(len(text), 4096)
+        self.assertIn("more", text)
+
+    def test_replies_only_to_configured_chat_and_status_command(self):
+        self.snap(s475="0")
+        self.assertTrue(bot.handle_update(self.update(), self.monitor, self.tg, "123", self.NOW))
+        self.assertTrue(bot.handle_update(self.update("/status@HeyBot"), self.monitor, self.tg,
+                                          "123", self.NOW))
+        self.assertFalse(bot.handle_update(self.update(chat=999), self.monitor, self.tg,
+                                           "123", self.NOW))
+        self.assertFalse(bot.handle_update(self.update("hello"), self.monitor, self.tg,
+                                           "123", self.NOW))
+        self.assertFalse(bot.handle_update(self.update(age=600), self.monitor, self.tg,
+                                           "123", self.NOW))
+        self.assertFalse(bot.handle_update({"update_id": 5, "edited_message": {}},
+                                           self.monitor, self.tg, "123", self.NOW))
+        self.assertEqual(len(self.tg.sent), 2)
+
+    def test_poll_loop_advances_offset_and_survives_errors(self):
+        tg = mock.Mock()
+        tg.get_updates.side_effect = [
+            [self.update(uid=10, age=0), self.update("hi", uid=11, age=0)],
+            requests.ConnectionError("down"),
+            bot.RateLimited(9),
+            [],
+        ]
+        sleeps = []
+        with mock.patch("time.time", return_value=self.NOW):
+            bot.poll_commands(tg, self.monitor, "123", sleep=sleeps.append, max_polls=4)
+        offsets = [c.args[0] for c in tg.get_updates.call_args_list]
+        self.assertEqual(offsets, [None, 12, 12, 12])
+        self.assertEqual(tg.send.call_count, 1)
+        self.assertEqual(sleeps, [10, 9])
+
+    def test_run_records_snapshot_and_errors(self):
+        session = mock.Mock()
+        session.get.side_effect = [FakeResponse(text=PAGE),
+                                   FakeResponse(text=stock_json(s475="1")),
+                                   requests.ConnectionError("down")]
+        bot.run(20, self.monitor, session, sleep=lambda s: None, max_cycles=2)
+        self.assertEqual(len(self.monitor.snapshot[0]), 3)
+        self.assertEqual(self.monitor.last_error[0], "ConnectionError")
+
+
 @unittest.skipUnless(os.environ.get("LIVE_TEST"), "set LIVE_TEST=1 to hit the live site")
 class LiveSiteTest(unittest.TestCase):
     def test_live_site_parses(self):

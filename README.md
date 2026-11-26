@@ -8,6 +8,14 @@ A small Telegram bot that checks [heymman.com](https://heymman.com/) every 20 se
 - Price changes, spec changes and servers going out of stock are not reported.
 - Each message lists the CPU, cores/threads, memory, storage, transfer, monthly price and an **Order now** link.
 
+## /status command
+
+Send `/status` to the bot at any time to check it's alive. It replies with every server in stock right now (specs, price, order link), or **No servers available**, plus how long ago the last check ran. If the latest check failed, a warning line says so.
+
+- Only messages from `TELEGRAM_CHAT_ID` get a reply. Everyone else is ignored.
+- Commands older than 2 minutes, such as ones sent while the dyno was restarting, are ignored.
+- The bot uses long polling (`getUpdates`), so no webhook or web dyno is needed. Run only **one** copy of the bot per token, because Telegram allows only one `getUpdates` poller at a time.
+
 State is kept in memory in a Python dictionary, with no database. After a dyno restart (Heroku restarts dynos at least once a day) you may get duplicate messages for servers that are still in stock.
 
 ## How availability is detected

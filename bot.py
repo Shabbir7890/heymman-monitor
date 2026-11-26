@@ -19,6 +19,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from html.parser import HTMLParser
 
@@ -198,7 +199,8 @@ def fetch(session, url):
 
 class Telegram:
     def __init__(self, token, chat_id, session=None, attempts=5, sleep=time.sleep):
-        self.url = f"https://api.telegram.org/bot{token}/sendMessage"
+        self.api = f"https://api.telegram.org/bot{token}"
+        self.url = f"{self.api}/sendMessage"
         self.chat_id = chat_id
         self.session = session or requests.Session()
         self.attempts = attempts
@@ -242,6 +244,26 @@ class Telegram:
                 self.sleep(wait)
         return False
 
+    def get_updates(self, offset, timeout=50):
+        """Long-poll Telegram for new messages. Raises on failure."""
+        params = {"timeout": timeout, "allowed_updates": '["message"]'}
+        if offset is not None:
+            params["offset"] = offset
+        resp = self.session.get(
+            f"{self.api}/getUpdates", params=params, timeout=(10, timeout + 15)
+        )
+        if resp.status_code == 429:
+            try:
+                retry = resp.json()["parameters"]["retry_after"]
+            except (ValueError, KeyError, TypeError):
+                retry = None
+            raise RateLimited(parse_retry_after(str(retry) if retry else None, 30))
+        if resp.status_code == 409:
+            raise RuntimeError("getUpdates conflict: a webhook is set or another "
+                               "instance of this bot is running")
+        resp.raise_for_status()
+        return resp.json().get("result") or []
+
 
 def format_message(pid, spec):
     e = html.escape
@@ -266,6 +288,11 @@ class Monitor:
     def __init__(self, notifier):
         self.notifier = notifier
         self.state = {}  # product_id -> True if available and already notified
+        # Read by the /status thread. Each attribute is replaced in a single
+        # assignment, so readers always see a consistent value.
+        self.snapshot = None  # (servers, stock, unix time of check)
+        self.last_error = None  # (message, unix time) of the latest failed check
+        self.started = time.time()
 
     def process(self, servers, stock):
         """Compare a successful snapshot to the previous one and notify.
@@ -289,6 +316,8 @@ def check_once(session, monitor):
     servers = parse_servers(fetch(session, SITE_URL))
     stock = parse_stock(fetch(session, STOCK_URL))
     monitor.process(servers, stock)
+    monitor.snapshot = (servers, stock, time.time())
+    monitor.last_error = None
     in_stock = sum(1 for pid in servers if stock.get(pid))
     log.info("Checked %d servers, %d in stock", len(servers), in_stock)
 
@@ -304,17 +333,104 @@ def run(interval, monitor, session, sleep=time.sleep, max_cycles=None):
             failures = 0
         except RateLimited as exc:
             delay = max(interval, exc.retry_after)
+            monitor.last_error = ("site rate limit", time.time())
             log.warning("Site rate limit hit, waiting %.0fs", delay)
         except (requests.RequestException, ParseError) as exc:
             failures += 1
             delay = min(interval * 2 ** min(failures, 10), MAX_BACKOFF)
+            monitor.last_error = (type(exc).__name__, time.time())
             log.warning("Check failed (%s: %s); retrying in %.0fs",
                         type(exc).__name__, exc, delay)
-        except Exception:
+        except Exception as exc:
             failures += 1
             delay = min(interval * 2 ** min(failures, 10), MAX_BACKOFF)
+            monitor.last_error = (type(exc).__name__, time.time())
             log.exception("Unexpected error; retrying in %.0fs", delay)
         sleep(delay)
+
+
+# --------------------------------------------------------------------------
+# /status command
+# --------------------------------------------------------------------------
+
+STATUS_MAX_CHARS = 3800  # Telegram's limit is 4096
+COMMAND_MAX_AGE = 120  # ignore commands older than this (sent while bot was down)
+
+
+def _ago(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 90:
+        return f"{seconds}s ago"
+    if seconds < 5400:
+        return f"{seconds // 60}m ago"
+    return f"{seconds // 3600}h {seconds % 3600 // 60}m ago"
+
+
+def format_status(monitor, now=None):
+    now = time.time() if now is None else now
+    e = html.escape
+    snapshot, error = monitor.snapshot, monitor.last_error
+    if snapshot is None:
+        lines = [f"⏳ Bot is running (started {_ago(now - monitor.started)}), "
+                 "but no check has succeeded yet."]
+    else:
+        servers, stock, checked = snapshot
+        available = [(pid, spec) for pid, spec in servers.items() if stock.get(pid)]
+        if available:
+            lines = [f"🟢 <b>{len(available)} of {len(servers)} servers available</b>", ""]
+            for i, (pid, spec) in enumerate(available):
+                line = (f"• {e(spec['processor'])}, {e(spec['memory'])}, "
+                        f"{e(spec['storage'])}: <b>{e(spec['price'])}</b> "
+                        f'<a href="{e(ORDER_URL.format(pid=pid))}">order</a>')
+                if sum(len(x) + 1 for x in lines) + len(line) > STATUS_MAX_CHARS:
+                    lines.append(f"…and {len(available) - i} more")
+                    break
+                lines.append(line)
+        else:
+            lines = [f"🔴 <b>No servers available</b> ({len(servers)} monitored)"]
+        lines += ["", f"Last check: {_ago(now - checked)}"]
+    if error is not None:
+        lines.append(f"⚠️ Latest check failed {_ago(now - error[1])} ({e(error[0])}); "
+                     "retrying automatically.")
+    return "\n".join(lines)
+
+
+def handle_update(update, monitor, telegram, chat_id, now=None):
+    """Reply to /status from the configured chat. Everything else is ignored."""
+    now = time.time() if now is None else now
+    msg = update.get("message") or {}
+    if str((msg.get("chat") or {}).get("id")) != str(chat_id):
+        return False
+    if now - msg.get("date", 0) > COMMAND_MAX_AGE:
+        return False
+    words = (msg.get("text") or "").split()
+    if not words or words[0].split("@")[0].lower() != "/status":
+        return False
+    telegram.send(format_status(monitor, now))
+    return True
+
+
+def poll_commands(telegram, monitor, chat_id, sleep=time.sleep, max_polls=None):
+    offset = None
+    failures = 0
+    polls = 0
+    while max_polls is None or polls < max_polls:
+        polls += 1
+        try:
+            for update in telegram.get_updates(offset):
+                offset = update["update_id"] + 1
+                handle_update(update, monitor, telegram, chat_id)
+            failures = 0
+        except RateLimited as exc:
+            sleep(exc.retry_after)
+        except Exception as exc:
+            # Log only the type: request errors include the URL with the token.
+            failures += 1
+            delay = min(5 * 2 ** min(failures, 6), 300)
+            log.warning("Command polling failed (%s); retrying in %ds",
+                        exc if isinstance(exc, RuntimeError) else type(exc).__name__,
+                        delay)
+            sleep(delay)
 
 
 def main():
@@ -341,7 +457,14 @@ def main():
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
     monitor = Monitor(Telegram(token, chat_id))
-    log.info("Monitoring %s every %.0fs", SITE_URL, interval)
+    # /status listener: daemon thread with its own HTTP session.
+    threading.Thread(
+        target=poll_commands,
+        args=(Telegram(token, chat_id), monitor, chat_id),
+        name="commands",
+        daemon=True,
+    ).start()
+    log.info("Monitoring %s every %.0fs; send /status for a summary", SITE_URL, interval)
     run(interval, monitor, session)
 
 
