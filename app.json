@@ -1,0 +1,26 @@
+{
+  "name": "heymman-monitor",
+  "description": "Telegram notifications when Heymman bare metal servers come back in stock.",
+  "repository": "https://github.com/Shabbir7890/heymman-monitor",
+  "keywords": ["python", "telegram", "stock-monitor"],
+  "buildpacks": [{ "url": "heroku/python" }],
+  "env": {
+    "TELEGRAM_BOT_TOKEN": {
+      "description": "Bot token from @BotFather.",
+      "required": true
+    },
+    "TELEGRAM_CHAT_ID": {
+      "description": "Chat ID that receives the notifications (your user ID or a group ID).",
+      "required": true
+    },
+    "POLL_INTERVAL": {
+      "description": "Seconds between checks (minimum 5).",
+      "value": "20",
+      "required": false
+    }
+  },
+  "formation": {
+    "worker": { "quantity": 1 }
+  },
+  "addons": []
+}
