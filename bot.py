@@ -246,7 +246,7 @@ class Telegram:
 
     def get_updates(self, offset, timeout=50):
         """Long-poll Telegram for new messages. Raises on failure."""
-        params = {"timeout": timeout, "allowed_updates": '["message"]'}
+        params = {"timeout": timeout, "allowed_updates": '["message","channel_post"]'}
         if offset is not None:
             params["offset"] = offset
         resp = self.session.get(
@@ -398,15 +398,25 @@ def format_status(monitor, now=None):
 def handle_update(update, monitor, telegram, chat_id, now=None):
     """Reply to /status from the configured chat. Everything else is ignored."""
     now = time.time() if now is None else now
-    msg = update.get("message") or {}
-    if str((msg.get("chat") or {}).get("id")) != str(chat_id):
+    msg = update.get("message") or update.get("channel_post") or {}
+    words = (msg.get("text") or "").split()
+    if not words or not words[0].startswith("/"):
+        return False
+    command = words[0].split("@")[0].lower()
+    chat = msg.get("chat") or {}
+    if str(chat.get("id")) != str(chat_id).strip():
+        # Logged so a wrong TELEGRAM_CHAT_ID is easy to spot and fix.
+        log.warning("Ignored %s from chat id %s (%s); TELEGRAM_CHAT_ID is %r. "
+                    "If this is your chat, set TELEGRAM_CHAT_ID=%s",
+                    command, chat.get("id"), chat.get("type"), chat_id, chat.get("id"))
         return False
     if now - msg.get("date", 0) > COMMAND_MAX_AGE:
+        log.info("Ignored old %s (sent %s)", command, _ago(now - msg.get("date", 0)))
         return False
-    words = (msg.get("text") or "").split()
-    if not words or words[0].split("@")[0].lower() != "/status":
+    if command != "/status":
         return False
-    telegram.send(format_status(monitor, now))
+    if telegram.send(format_status(monitor, now)):
+        log.info("Replied to /status")
     return True
 
 
@@ -419,6 +429,7 @@ def poll_commands(telegram, monitor, chat_id, sleep=time.sleep, max_polls=None):
         try:
             for update in telegram.get_updates(offset):
                 offset = update["update_id"] + 1
+                log.info("Telegram update received")
                 handle_update(update, monitor, telegram, chat_id)
             failures = 0
         except RateLimited as exc:
@@ -464,7 +475,8 @@ def main():
         name="commands",
         daemon=True,
     ).start()
-    log.info("Monitoring %s every %.0fs; send /status for a summary", SITE_URL, interval)
+    log.info("Monitoring %s every %.0fs; /status answered for chat id %r",
+             SITE_URL, interval, chat_id)
     run(interval, monitor, session)
 
 

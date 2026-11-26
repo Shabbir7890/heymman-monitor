@@ -319,6 +319,19 @@ class StatusCommandTest(unittest.TestCase):
                                            self.monitor, self.tg, "123", self.NOW))
         self.assertEqual(len(self.tg.sent), 2)
 
+    def test_wrong_chat_is_logged_with_its_id(self):
+        with self.assertLogs("heymman", "WARNING") as logs:
+            bot.handle_update(self.update(chat=-100555), self.monitor, self.tg, "123", self.NOW)
+        self.assertIn("TELEGRAM_CHAT_ID=-100555", logs.output[0])
+        self.assertEqual(self.tg.sent, [])
+
+    def test_channel_post_and_whitespace_in_chat_id(self):
+        self.snap(s475="0")
+        upd = {"update_id": 1, "channel_post": {
+            "chat": {"id": -100777, "type": "channel"}, "date": self.NOW, "text": "/status"}}
+        self.assertTrue(bot.handle_update(upd, self.monitor, self.tg, " -100777 ", self.NOW))
+        self.assertEqual(len(self.tg.sent), 1)
+
     def test_poll_loop_advances_offset_and_survives_errors(self):
         tg = mock.Mock()
         tg.get_updates.side_effect = [
