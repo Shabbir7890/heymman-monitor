@@ -1,10 +1,10 @@
-"""Telegram stock monitor for https://heymman.com/ bare metal servers.
+"""Telegram + Discord stock monitor for https://heymman.com/ bare metal servers.
 
 How the site shows availability (checked against the live site):
-  * The homepage HTML has a table (class "servers_table") with one <tr> per
+- The homepage HTML has a table (class "servers_table") with one <tr> per
     server. The last cell holds the WHMCS product id in an Angular binding:
         <td ng-bind-html="475 | getAvailabilityServers:this"></td>
-  * The browser fetches /script.php, a JSON list of
+- The browser fetches /script.php, a JSON list of
         {"id": "475", "qty": "0", "stockcontrol": "1"}
     and script.js shows "ORDER NOW" when  qty > 0  or  !stockcontrol,
     otherwise "UNAVAILABLE". Ids missing from the JSON count as UNAVAILABLE.
@@ -193,23 +193,28 @@ def fetch(session, url):
 
 
 # --------------------------------------------------------------------------
-# Telegram
+# Telegram & Discord Notifiers
 # --------------------------------------------------------------------------
 
 
 class Telegram:
-    def __init__(self, token, chat_id, session=None, attempts=5, sleep=time.sleep):
+    def __init__(self, token, chat_ids, session=None, attempts=5, sleep=time.sleep):
         self.api = f"https://api.telegram.org/bot{token}"
         self.url = f"{self.api}/sendMessage"
-        self.chat_id = chat_id
+        self.chat_ids = list(chat_ids)
         self.session = session or requests.Session()
         self.attempts = attempts
         self.sleep = sleep
 
-    def send(self, text):
-        """Send a message, retrying on failure. Returns True on success."""
+    def send(self, text, chat_id=None):
+        """Send a message to one chat_id or all configured chat_ids."""
+        targets = [chat_id] if chat_id is not None else self.chat_ids
+        results = [self._send_one(text, target) for target in targets]
+        return any(results)
+
+    def _send_one(self, text, target_chat_id):
         payload = {
-            "chat_id": self.chat_id,
+            "chat_id": target_chat_id,
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
@@ -229,15 +234,12 @@ class Telegram:
                         str(retry) if retry else resp.headers.get("Retry-After"), wait
                     )
                 elif 400 <= resp.status_code < 500:
-                    # Bad token/chat id etc. Retrying now won't help, but the
-                    # next poll cycle will try again.
-                    log.error("Telegram rejected message: %s %s",
-                              resp.status_code, resp.text[:300])
+                    log.error("Telegram rejected message for %s: %s %s",
+                              target_chat_id, resp.status_code, resp.text[:300])
                     return False
                 log.warning("Telegram HTTP %s (attempt %d/%d)",
                             resp.status_code, attempt, self.attempts)
             except requests.RequestException as exc:
-                # Avoid logging the exception text in full: it can contain the URL with the token.
                 log.warning("Telegram request failed: %s (attempt %d/%d)",
                             type(exc).__name__, attempt, self.attempts)
             if attempt < self.attempts:
@@ -265,6 +267,73 @@ class Telegram:
         return resp.json().get("result") or []
 
 
+class DiscordWebhook:
+    def __init__(self, webhook_url, session=None, attempts=5, sleep=time.sleep):
+        self.url = webhook_url
+        self.session = session or requests.Session()
+        self.attempts = attempts
+        self.sleep = sleep
+
+    def send_stock(self, pid, spec):
+        order_link = ORDER_URL.format(pid=pid)
+        payload = {
+            "embeds": [
+                {
+                    "title": "🟢 Heymman server in stock",
+                    "url": order_link,
+                    "color": 0x2ECC71,
+                    "fields": [
+                        {"name": "CPU", "value": spec["processor"], "inline": False},
+                        {"name": "Cores/Threads", "value": spec["cores"], "inline": True},
+                        {"name": "Memory", "value": spec["memory"], "inline": True},
+                        {"name": "Storage", "value": spec["storage"], "inline": True},
+                        {"name": "Transfer", "value": spec["transfer"], "inline": True},
+                        {"name": "Price", "value": f"**{spec['price']}**", "inline": True},
+                        {"name": "Order", "value": f"[Order now]({order_link})", "inline": False},
+                    ],
+                }
+            ]
+        }
+        for attempt in range(1, self.attempts + 1):
+            wait = min(2 ** attempt, 60)
+            try:
+                resp = self.session.post(self.url, json=payload, timeout=HTTP_TIMEOUT)
+                if resp.status_code in (200, 204):
+                    return True
+                if resp.status_code == 429:
+                    try:
+                        retry = resp.json().get("retry_after")
+                    except ValueError:
+                        retry = None
+                    wait = parse_retry_after(
+                        str(retry) if retry else resp.headers.get("Retry-After"), wait
+                    )
+                elif 400 <= resp.status_code < 500:
+                    log.error("Discord rejected webhook: %s %s",
+                              resp.status_code, resp.text[:300])
+                    return False
+                log.warning("Discord HTTP %s (attempt %d/%d)",
+                            resp.status_code, attempt, self.attempts)
+            except requests.RequestException as exc:
+                log.warning("Discord request failed: %s (attempt %d/%d)",
+                            type(exc).__name__, attempt, self.attempts)
+            if attempt < self.attempts:
+                self.sleep(wait)
+        return False
+
+
+class MultiNotifier:
+    def __init__(self, telegram, discord=None):
+        self.telegram = telegram
+        self.discord = discord
+
+    def send_stock(self, pid, spec):
+        results = [self.telegram.send(format_message(pid, spec))]
+        if self.discord is not None:
+            results.append(self.discord.send_stock(pid, spec))
+        return any(results)
+
+
 def format_message(pid, spec):
     e = html.escape
     return (
@@ -288,26 +357,19 @@ class Monitor:
     def __init__(self, notifier):
         self.notifier = notifier
         self.state = {}  # product_id -> True if available and already notified
-        # Read by the /status thread. Each attribute is replaced in a single
-        # assignment, so readers always see a consistent value.
         self.snapshot = None  # (servers, stock, unix time of check)
         self.last_error = None  # (message, unix time) of the latest failed check
         self.started = time.time()
 
     def process(self, servers, stock):
-        """Compare a successful snapshot to the previous one and notify.
-
-        Only called with fully parsed data, so failures never change state.
-        A server is marked as notified only after the message was delivered;
-        a failed send is retried on the next cycle.
-        """
+        """Compare a successful snapshot to the previous one and notify."""
         new_state = {}
         for pid, spec in servers.items():
             available = stock.get(pid, False)
             already = self.state.get(pid, False)
             if available and not already:
                 log.info("Available: %s %s %s", pid, spec["processor"], spec["price"])
-                available = self.notifier.send(format_message(pid, spec))
+                available = self.notifier.send_stock(pid, spec)
             new_state[pid] = available
         self.state = new_state
 
@@ -395,8 +457,8 @@ def format_status(monitor, now=None):
     return "\n".join(lines)
 
 
-def handle_update(update, monitor, telegram, chat_id, now=None):
-    """Reply to /status from the configured chat. Everything else is ignored."""
+def handle_update(update, monitor, telegram, admin_chat_ids, now=None):
+    """Reply to /status from authorized admin chat(s). Everything else is ignored."""
     now = time.time() if now is None else now
     msg = update.get("message") or update.get("channel_post") or {}
     words = (msg.get("text") or "").split()
@@ -404,23 +466,22 @@ def handle_update(update, monitor, telegram, chat_id, now=None):
         return False
     command = words[0].split("@")[0].lower()
     chat = msg.get("chat") or {}
-    if str(chat.get("id")) != str(chat_id).strip():
-        # Logged so a wrong TELEGRAM_CHAT_ID is easy to spot and fix.
-        log.warning("Ignored %s from chat id %s (%s); TELEGRAM_CHAT_ID is %r. "
-                    "If this is your chat, set TELEGRAM_CHAT_ID=%s",
-                    command, chat.get("id"), chat.get("type"), chat_id, chat.get("id"))
+    sender_chat_id = str(chat.get("id"))
+    if sender_chat_id not in admin_chat_ids:
+        log.warning("Ignored %s from chat id %s (%s); allowed admin IDs: %s",
+                    command, sender_chat_id, chat.get("type"), admin_chat_ids)
         return False
     if now - msg.get("date", 0) > COMMAND_MAX_AGE:
         log.info("Ignored old %s (sent %s)", command, _ago(now - msg.get("date", 0)))
         return False
     if command != "/status":
         return False
-    if telegram.send(format_status(monitor, now)):
-        log.info("Replied to /status")
+    if telegram.send(format_status(monitor, now), chat_id=sender_chat_id):
+        log.info("Replied to /status in %s", sender_chat_id)
     return True
 
 
-def poll_commands(telegram, monitor, chat_id, sleep=time.sleep, max_polls=None):
+def poll_commands(telegram, monitor, admin_chat_ids, sleep=time.sleep, max_polls=None):
     offset = None
     failures = 0
     polls = 0
@@ -430,12 +491,11 @@ def poll_commands(telegram, monitor, chat_id, sleep=time.sleep, max_polls=None):
             for update in telegram.get_updates(offset):
                 offset = update["update_id"] + 1
                 log.info("Telegram update received")
-                handle_update(update, monitor, telegram, chat_id)
+                handle_update(update, monitor, telegram, admin_chat_ids)
             failures = 0
         except RateLimited as exc:
             sleep(exc.retry_after)
         except Exception as exc:
-            # Log only the type: request errors include the URL with the token.
             failures += 1
             delay = min(5 * 2 ** min(failures, 6), 300)
             log.warning("Command polling failed (%s); retrying in %ds",
@@ -444,18 +504,28 @@ def poll_commands(telegram, monitor, chat_id, sleep=time.sleep, max_polls=None):
             sleep(delay)
 
 
+def _parse_id_list(raw):
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    # urllib3 logs full URLs at DEBUG; keep it quiet so the bot token never leaks.
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
+    chat_ids = _parse_id_list(os.environ.get("TELEGRAM_CHAT_ID", ""))
+    if not token or not chat_ids:
         log.error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set")
         sys.exit(1)
+
+    admin_raw = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip()
+    admin_chat_ids = set(_parse_id_list(admin_raw)) if admin_raw else set(chat_ids)
+
+    discord_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    discord = DiscordWebhook(discord_url) if discord_url else None
+
     try:
         interval = float(os.environ.get("POLL_INTERVAL") or 20)
     except ValueError:
@@ -467,16 +537,20 @@ def main():
 
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
-    monitor = Monitor(Telegram(token, chat_id))
-    # /status listener: daemon thread with its own HTTP session.
+    notifier = MultiNotifier(Telegram(token, chat_ids), discord=discord)
+    monitor = Monitor(notifier)
+
     threading.Thread(
         target=poll_commands,
-        args=(Telegram(token, chat_id), monitor, chat_id),
+        args=(Telegram(token, chat_ids), monitor, admin_chat_ids),
         name="commands",
         daemon=True,
     ).start()
-    log.info("Monitoring %s every %.0fs; /status answered for chat id %r",
-             SITE_URL, interval, chat_id)
+
+    log.info(
+        "Monitoring %s every %.0fs; Telegram targets=%s, Admin IDs=%s, Discord=%s",
+        SITE_URL, interval, chat_ids, sorted(admin_chat_ids), bool(discord)
+    )
     run(interval, monitor, session)
 
 
