@@ -322,6 +322,17 @@ class DiscordWebhook:
         return False
 
 
+def discord_webhooks():
+    """Accept comma-separated URLs and an optional second Heroku config var."""
+    urls = {}
+    for key in ("DISCORD_WEBHOOK_URL", "DISCORD_WEBHOOK_URL_2"):
+        for value in os.getenv(key, "").split(","):
+            url = value.strip()
+            if url:
+                urls[url] = None
+    return [DiscordWebhook(url) for url in urls]
+
+
 class MultiNotifier:
     def __init__(self, telegram, discord=None):
         self.telegram = telegram
@@ -329,8 +340,8 @@ class MultiNotifier:
 
     def send_stock(self, pid, spec):
         results = [self.telegram.send(format_message(pid, spec))]
-        if self.discord is not None:
-            results.append(self.discord.send_stock(pid, spec))
+        for webhook in self.discord or []:
+            results.append(webhook.send_stock(pid, spec))
         return any(results)
 
 
@@ -518,8 +529,7 @@ def main():
         log.error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set")
         sys.exit(1)
 
-    discord_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
-    discord = DiscordWebhook(discord_url) if discord_url else None
+    discord = discord_webhooks()
 
     try:
         interval = float(os.environ.get("POLL_INTERVAL") or 20)
@@ -544,7 +554,7 @@ def main():
 
     log.info(
         "Monitoring %s every %.0fs; Telegram targets=%s, /status=public, Discord=%s",
-        SITE_URL, interval, chat_ids, bool(discord)
+        SITE_URL, interval, chat_ids, len(discord)
     )
     run(interval, monitor, session)
 
